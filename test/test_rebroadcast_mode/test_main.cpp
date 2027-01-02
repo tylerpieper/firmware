@@ -23,6 +23,11 @@
 //                      and on an upgraded copy. Re-encoding the decoded copy instead drops any field
 //                      this build does not know and changes the frame on the air, so the frames here
 //                      carry one: a relay that re-encodes fails on size and bytes.
+//   decoded,           Router::dispatchReceived() in src/mesh/Router.cpp filters decoded packets under
+//   CORE_PORTNUMS_ONLY CORE_PORTNUMS_ONLY: NODE_STATUS_APP is accepted and relayed, while non-core
+//                      portnums such as PAXCOUNTER_APP are dropped. This guards against dropping
+//                      status messages on routers (whose default rebroadcast mode is
+//                      CORE_PORTNUMS_ONLY) and against non-core portnums leaking through the filter.
 //
 // The harness builds real PKI frames, so the suite runs only where PKI is compiled in.
 
@@ -448,6 +453,45 @@ void test_upgraded_copy_is_relayed_with_its_received_ciphertext(void)
     assertRelayedAsReceived(upgraded, pipelineRadio->lastSent());
 }
 
+static meshtastic_MeshPacket makeChannelBroadcastOnPort(NodeNum from, meshtastic_PortNum port, PacketId id)
+{
+    meshtastic_MeshPacket p = makeDecoded(from, NODENUM_BROADCAST, port, SMALL_PAYLOAD);
+    p.id = id;
+    p.hop_limit = 1;
+    p.hop_start = 2;
+    p.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
+    return channelEncode(p);
+}
+
+void test_core_portnums_only_relays_node_status_app(void)
+{
+    config.device.rebroadcast_mode = meshtastic_Config_DeviceConfig_RebroadcastMode_CORE_PORTNUMS_ONLY;
+    const meshtastic_MeshPacket p = makeChannelBroadcastOnPort(REMOTE_NODE, meshtastic_PortNum_NODE_STATUS_APP, 0xADB30001);
+
+    runPipelineIngress(p);
+    TEST_ASSERT_EQUAL_MESSAGE(1, pipelineRadio->sendCalls, "CORE_PORTNUMS_ONLY must relay NODE_STATUS_APP");
+    TEST_ASSERT_EQUAL_MESSAGE(1, drainPhoneQueue(), "CORE_PORTNUMS_ONLY must deliver NODE_STATUS_APP locally");
+    assertRelayedAsReceived(p, pipelineRadio->lastSent());
+}
+
+void test_core_portnums_only_drops_non_core_portnum(void)
+{
+    config.device.rebroadcast_mode = meshtastic_Config_DeviceConfig_RebroadcastMode_CORE_PORTNUMS_ONLY;
+    const meshtastic_MeshPacket dropped = makeChannelBroadcastOnPort(REMOTE_NODE, meshtastic_PortNum_PAXCOUNTER_APP, 0xADB30002);
+
+    runPipelineIngress(dropped);
+    TEST_ASSERT_EQUAL_MESSAGE(0, pipelineRadio->sendCalls, "CORE_PORTNUMS_ONLY must not relay PAXCOUNTER_APP");
+    TEST_ASSERT_EQUAL_MESSAGE(0, drainPhoneQueue(), "CORE_PORTNUMS_ONLY must not deliver PAXCOUNTER_APP locally");
+
+    pipelineRadio->reset();
+    config.device.rebroadcast_mode = meshtastic_Config_DeviceConfig_RebroadcastMode_ALL;
+    const meshtastic_MeshPacket allowed = makeChannelBroadcastOnPort(REMOTE_NODE, meshtastic_PortNum_PAXCOUNTER_APP, 0xADB30003);
+
+    runPipelineIngress(allowed);
+    TEST_ASSERT_EQUAL_MESSAGE(1, pipelineRadio->sendCalls, "ALL relays PAXCOUNTER_APP");
+    TEST_ASSERT_EQUAL_MESSAGE(1, drainPhoneQueue(), "ALL delivers PAXCOUNTER_APP locally");
+}
+
 void setup()
 {
     pipelineHarnessCreate();
@@ -467,6 +511,8 @@ void setup()
     RUN_TEST(test_relay_decision_ignores_signature_policy);
     RUN_TEST(test_readable_frame_is_relayed_with_its_received_ciphertext);
     RUN_TEST(test_upgraded_copy_is_relayed_with_its_received_ciphertext);
+    RUN_TEST(test_core_portnums_only_relays_node_status_app);
+    RUN_TEST(test_core_portnums_only_drops_non_core_portnum);
     const int result = UNITY_END();
     pipelineHarnessDestroy();
     exit(result);
